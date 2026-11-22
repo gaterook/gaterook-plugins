@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  ClickHouse as a connector module (docs/module-architecture.md): six read-only tools over ClickHouse's HTTP
+  ClickHouse as a connector module (docs/module-architecture.md): reads and approved row operations over ClickHouse's HTTP
   interface. The connector API and Jackson are provided by the module host (parent-first); HTTP goes through the
   host's guarded ExecContext.egress(). The module brings no library.
 
@@ -26,7 +26,8 @@
 
   <properties>
     <!-- The version of module.json; tools/modules.mjs keeps the two equal. -->
-    <module.version>2.0.1</module.version>
+    <connector-api.version>2.1.0</connector-api.version>
+    <module.version>2.0.2</module.version>
   </properties>
 
   <dependencies>

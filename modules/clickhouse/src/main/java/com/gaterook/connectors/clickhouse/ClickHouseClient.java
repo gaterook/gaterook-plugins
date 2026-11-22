@@ -37,7 +37,7 @@ final class ClickHouseClient {
   static final long MAX_BYTES = 8L * 1024 * 1024;
 
   /** {@code Code: 60. DB::Exception: …} — how ClickHouse reports an error in the body. */
-  private static final Pattern EXCEPTION = Pattern.compile("Code:\\s*(\\d+)\\.\\s*DB::Exception:\\s*(.*)", Pattern.DOTALL);
+  private static final Pattern EXCEPTION = Pattern.compile("Code:\\s*(\\d{1,6})\\.\\s*DB::Exception:\\s*(.*)", Pattern.DOTALL);
 
   /** Error codes about the account (ClickHouse {@code ErrorCodes.cpp}). */
   static final int UNKNOWN_USER = 192;
@@ -71,6 +71,7 @@ final class ClickHouseClient {
   private final SecretResolver secrets;
   private final ExecContext ctx;
   private String password;
+  private String queryId;
 
   ClickHouseClient(ClickHouseConfig config, SecretResolver secrets, ExecContext ctx) {
     this.config = config;
@@ -96,6 +97,15 @@ final class ClickHouseClient {
     return query(sql, params, maxRows, true);
   }
 
+  void identify(String id) {
+    queryId = id;
+  }
+
+  /** Only a statement generated from an approved structured action reaches this path. */
+  Answer change(String sql, Map<String, String> params) throws ConnectorException {
+    return exchange(sql, params, 1, true, true);
+  }
+
   /** Lists databases using the account's server default, before a database has been selected. */
   Answer discoverDatabases() throws ConnectorException {
     return query("SHOW DATABASES", Map.of(), 1000, false);
@@ -103,7 +113,12 @@ final class ClickHouseClient {
 
   private Answer query(String sql, Map<String, String> params, int maxRows, boolean selectDatabase)
       throws ConnectorException {
-    URI uri = uri(params, maxRows, selectDatabase);
+    return exchange(sql, params, maxRows, selectDatabase, false);
+  }
+
+  private Answer exchange(String sql, Map<String, String> params, int maxRows, boolean selectDatabase, boolean change)
+      throws ConnectorException {
+    URI uri = uri(params, maxRows, selectDatabase, change);
     Map<String, List<String>> headers = new LinkedHashMap<>();
     headers.put("Accept", List.of("application/json"));
     headers.put("Content-Type", List.of("text/plain; charset=utf-8"));
@@ -135,6 +150,9 @@ final class ClickHouseClient {
       throw ConnectorException.resourceError("ClickHouse answered HTTP " + r.status() + " at " + config.host() + ".",
           null);
     }
+    if (change && text.isBlank()) {
+      return new Answer(new Table(List.of(), List.of(), Manifests.JSON.createArrayNode(), 0, null, elapsed), null);
+    }
     JsonNode json;
     try {
       json = Manifests.JSON.readTree(text);
@@ -164,19 +182,24 @@ final class ClickHouseClient {
 
   /** The URL of a query: the database, the format, the limits and the parameters. */
   URI uri(Map<String, String> params, int maxRows) {
-    return uri(params, maxRows, true);
+    return uri(params, maxRows, true, false);
   }
 
-  private URI uri(Map<String, String> params, int maxRows, boolean selectDatabase) {
+  private URI uri(Map<String, String> params, int maxRows, boolean selectDatabase, boolean change) {
     StringBuilder q = new StringBuilder(config.base().toString()).append('?');
     if (selectDatabase) q.append("database=").append(enc(config.database())).append('&');
     q.append("default_format=JSONCompact");
-    q.append("&readonly=1");
-    q.append("&allow_ddl=0");
+    if (change) {
+      q.append("&wait_end_of_query=1");
+    } else {
+      q.append("&readonly=1&allow_ddl=0");
+    }
     q.append("&max_execution_time=").append(config.maxExecutionSeconds());
     q.append("&max_result_rows=").append(maxRows + 1L);
     q.append("&result_overflow_mode=break");
-    if (ctx.callId() != null && ctx.callId().matches("[A-Za-z0-9_-]{1,64}")) {
+    if (queryId != null) {
+      q.append("&query_id=").append(enc(queryId));
+    } else if (ctx.callId() != null && ctx.callId().matches("[A-Za-z0-9_-]{1,64}")) {
       q.append("&query_id=").append(enc("gaterook-" + ctx.callId()));
     }
     for (Map.Entry<String, String> p : params.entrySet()) {

@@ -59,6 +59,8 @@ All connector types of one module share one host process. The host starts on the
 
 A call that can't reach its connector fails closed. A change whose answer doesn't arrive is reported as unknown and is never sent twice.
 
+Connector API 2.1 provides `ExecContext.callerScope()` for connector modules. The value is opaque and binds the authenticated client, endpoint, connection and configuration revision. Keep backend job identifiers private and check that scope at the point of observation and cancellation. A scope can be absent. A call without a scope cannot manage jobs. Modules using this method must declare a minimum connector API of 2.1.0.
+
 ## The package
 
 A module is one JAR:

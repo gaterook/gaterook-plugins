@@ -22,7 +22,7 @@ class ManifestTest {
   void theManifestParsesAndTheCodeServesExactlyItsTools() throws Exception {
     PluginManifest manifest = PluginManifest.parse(TestCalls.manifest());
     assertThat(manifest.id()).isEqualTo("clickhouse");
-    assertThat(manifest.version()).isEqualTo("2.0.1");
+    assertThat(manifest.version()).isEqualTo("2.0.2");
     assertThat(manifest.name()).isEqualTo("ClickHouse");
     assertThat(manifest.icon()).isEqualTo("database");
     assertThat(manifest.group()).isEqualTo("Databases");
@@ -38,16 +38,17 @@ class ManifestTest {
   }
 
   @Test
-  void sixToolsAllDeclaredReadsThatRunAtOnce() throws Exception {
+  void readsAndChangesHaveTheExpectedModes() throws Exception {
     PluginManifest manifest = PluginManifest.parse(TestCalls.manifest());
     assertThat(manifest.tools()).extracting(ToolDefinition::name).containsExactly("clickhouse_query",
         "clickhouse_list_databases", "clickhouse_list_tables", "clickhouse_describe_table", "clickhouse_explain",
-        "clickhouse_running_queries");
+        "clickhouse_running_queries", "clickhouse_execute", "clickhouse_cancel_query");
     assertThat(manifest.connectorManifests()).extracting(m -> m.kind())
         .containsExactly(com.gaterook.connector.api.ConnectorManifest.Kind.BUILT_IN);
     for (ToolDefinition t : manifest.connectorManifests().getFirst().tools()) {
-      assertThat(t.nature()).as(t.name()).isEqualTo(ToolDefinition.Nature.READ);
-      assertThat(t.annotations()).as(t.name()).isEqualTo(new ToolDefinition.Annotations(true, false, true, false));
+      boolean mutation = List.of("clickhouse_execute", "clickhouse_cancel_query").contains(t.name());
+      assertThat(t.nature()).isEqualTo(mutation ? ToolDefinition.Nature.MUTATION : ToolDefinition.Nature.READ);
+      assertThat(t.annotations().readOnlyHint()).isEqualTo(!mutation);
       // One of GateRook's own types: a read runs at once, a change waits for a person, on every environment.
       ToolDefinition.Mode expected = t.nature() == ToolDefinition.Nature.READ ? ToolDefinition.Mode.READ_ONLY
           : ToolDefinition.Mode.APPROVAL;
