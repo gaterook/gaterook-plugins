@@ -14,8 +14,12 @@ final class RowChange {
 
   private RowChange() {}
 
-  static String statement(JsonNode args) throws ConnectorException {
-    String table = identifier(args.path("table").asString(""));
+  static String statement(JsonNode args, String database) throws ConnectorException {
+    String name = args.path("table").asString("");
+    String table = identifier(name);
+    if ("system".equalsIgnoreCase(database) && ReadOnlySql.historyTable(name.toLowerCase(java.util.Locale.ROOT))) {
+      throw ConnectorException.denied("Server-wide query history cannot be changed through this connector.");
+    }
     String operation = args.path("operation").asString("");
     Set<String> fields = switch (operation) {
       case "insert" -> Set.of("connection", "database", "operation", "table", "rows");

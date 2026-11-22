@@ -4,13 +4,16 @@ import static com.gaterook.connectors.clickhouse.ClickHouseConnectorTest.scoped;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.gaterook.connector.api.Classification;
 import com.gaterook.connector.api.ConnectionConfig;
 import com.gaterook.connector.api.ConnectorException;
+import com.gaterook.connector.api.PolicyView;
 import com.gaterook.connector.api.ToolResult;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import tools.jackson.databind.node.ObjectNode;
 
 /** A disposable local ClickHouse with analytics.events(id UInt64, value String) and the TestCalls login. */
 @EnabledIfSystemProperty(named = "clickhouse.testPort", matches = "[0-9]+")
@@ -18,6 +21,28 @@ class ClickHouseServerIT {
   private final ClickHouseConnector connector = new ClickHouseConnector();
   private final ConnectionConfig cfg = TestCalls.local(Integer.getInteger("clickhouse.testPort"));
   private final TestCalls.Secrets secrets = new TestCalls.Secrets();
+
+  @Test
+  void serverWideActivityIsUnavailableToOrdinaryQueries() {
+    var write = TestCalls.call("clickhouse_execute", """
+        {"operation":"delete","database":"system","table":"query_log","where":{"type":"test"}}""");
+    var settings = (ObjectNode) cfg.config().deepCopy();
+    settings.put("database", "system").putArray("databases").add("system");
+    var system = new ConnectionConfig(cfg.id(), cfg.name(), cfg.type(), cfg.env(), cfg.version(), settings,
+        cfg.secretFields(), cfg.metadata());
+    var decision = connector.classify(write, system,
+        new PolicyView(system.env(), "dev.clickhouse", null, null));
+    assertThat(decision.kind()).isEqualTo(Classification.Kind.DENY);
+    ObjectNode retained = settings.objectNode().put("tool", "clickhouse_execute").put("connection", system.id())
+        .put("version", system.version()).set("arguments", write.arguments());
+    assertThatThrownBy(() -> connector.execute(write, system, secrets, scoped("first", retained)))
+        .isInstanceOf(ConnectorException.class).hasMessageContaining("history");
+    for (String tool : java.util.List.of("clickhouse_query", "clickhouse_explain")) {
+      var call = TestCalls.call(tool, "{\"sql\":\"SELECT count() FROM `system`.`query_log`\"}");
+      assertThatThrownBy(() -> connector.execute(call, cfg, secrets, scoped("first", null)))
+          .isInstanceOf(ConnectorException.class).hasMessageContaining("history");
+    }
+  }
 
   @Test
   void approvedInsertUpdateAndDeleteRunAgainstTheDatabase() throws Exception {

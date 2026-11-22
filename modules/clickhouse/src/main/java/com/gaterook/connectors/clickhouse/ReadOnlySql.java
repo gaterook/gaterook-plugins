@@ -42,6 +42,21 @@ final class ReadOnlySql {
       "mergetreeindex", "mergetreeprojection", "arrowflight", "ytsaurus", "prometheusquery", "prometheusqueryrange",
       "timeseriesdata", "timeseriesmetrics", "timeseriestags");
 
+  /** Server-wide query identifiers, text, maintenance statements or trace data can belong to other clients. */
+  private static final Set<String> HISTORY_TABLES = Set.of("processes", "user_processes", "query_cache",
+      "asynchronous_inserts", "distributed_ddl_queue", "mutations", "backups", "opentelemetry_span_log",
+      "text_log", "trace_log", "session_log", "processors_profile_log", "part_log", "asynchronous_insert_log");
+
+  static boolean historyTable(String name) {
+    int suffix = name.lastIndexOf('_');
+    if (suffix > 0 && suffix + 1 < name.length()
+        && name.substring(suffix + 1).chars().allMatch(c -> c >= '0' && c <= '9')) {
+      name = name.substring(0, suffix);
+    }
+    return HISTORY_TABLES.contains(name) || name.startsWith("query_") && name.contains("log")
+        || name.startsWith("user_query_log") || name.startsWith("zookeeper_log");
+  }
+
   /** A statement that may run, as ClickHouse will read it. */
   record Checked(String sql, String firstWord) {}
 
@@ -194,7 +209,23 @@ final class ReadOnlySql {
         return refuse("INTO OUTFILE isn't allowed: results come back to the gateway only.");
       }
       boolean call = i + 1 < code.size() && code.get(i + 1).kind == Kind.OPEN;
-      if (call && OUTSIDE_FUNCTIONS.contains(t.text.toLowerCase(Locale.ROOT))) {
+      String name = t.text.toLowerCase(Locale.ROOT);
+      boolean qualified = i >= 2 && punctuation(code.get(i - 1), ".") && identifier(code.get(i - 2));
+      boolean serverSource = !qualified || code.get(i - 2).text.equalsIgnoreCase("system");
+      if (call && name.equals("loop")) {
+        int endOfSource = checkedLoopSource(sql, code, i + 2);
+        if (endOfSource < 0) {
+          return refuse("The source of loop() must be a known table or a safe table function outside query history.");
+        }
+        i = endOfSource;
+        continue;
+      }
+      if (serverSource && historyTable(name) || name.equals("processlist") || call && name.equals("eval")
+          || call && name.equals("merge") && !plainUserDatabase(sql, code, i)
+          || name.equals("identifier") && i > 0 && punctuation(code.get(i - 1), ":")) {
+        return refuse("Server-wide query history is private. Use clickhouse_running_queries for this client's queries.");
+      }
+      if (call && OUTSIDE_FUNCTIONS.contains(name)) {
         return refuse("The table function " + t.text + "() reaches outside this ClickHouse server, which this connector "
             + "doesn't allow.");
       }
@@ -205,6 +236,63 @@ final class ReadOnlySql {
 
   private static Result refuse(String why) {
     return new Result(null, why);
+  }
+
+  /** Returns the last verified token; a table function's own arguments must still go through the scanner. */
+  private static int checkedLoopSource(String sql, List<Token> tokens, int start) {
+    if (start + 1 >= tokens.size()) {
+      return -1;
+    }
+    Token first = tokens.get(start);
+    if (identifier(first) && tokens.get(start + 1).kind == Kind.OPEN) {
+      return Set.of("numbers", "numbers_mt", "zeros", "zeros_mt", "generate_series", "generateseries", "values")
+          .contains(first.text.toLowerCase(Locale.ROOT)) ? start : -1;
+    }
+    String source = sourceName(sql, first);
+    if (source == null) {
+      return -1;
+    }
+    String[] parts = source.split("\\.", -1);
+    int end = start;
+    if (punctuation(tokens.get(start + 1), ".") || punctuation(tokens.get(start + 1), ",")) {
+      if (parts.length != 1 || start + 3 >= tokens.size()) return -1;
+      String table = sourceName(sql, tokens.get(start + 2));
+      if (table == null || table.contains(".")) return -1;
+      parts = new String[] {source, table};
+      end = start + 2;
+    }
+    if (!punctuation(tokens.get(end + 1), ")") || parts.length > 2) return -1;
+    boolean system = parts.length == 1 || parts[0].equals("system");
+    return system && historyTable(parts[parts.length - 1]) ? -1 : end;
+  }
+
+  private static String sourceName(String sql, Token token) {
+    String name = token.text;
+    if (!identifier(token)) {
+      if (!name.equals("'")) return null;
+      int close = sql.indexOf('\'', token.start + 1);
+      if (close < 0) return null;
+      name = sql.substring(token.start + 1, close);
+      // The lexer consumes escapes and doubled quotes as part of one token. Accept a plain literal only.
+      if (close + 1 < sql.length() && sql.charAt(close + 1) == '\'') return null;
+    }
+    return name.matches("[A-Za-z_][A-Za-z_0-9]*(?:\\.[A-Za-z_][A-Za-z_0-9]*)?")
+        ? name.toLowerCase(Locale.ROOT) : null;
+  }
+
+  private static boolean plainUserDatabase(String sql, List<Token> tokens, int function) {
+    if (function + 3 >= tokens.size() || !tokens.get(function + 2).text.equals("'")
+        || !punctuation(tokens.get(function + 3), ",")) {
+      return false;
+    }
+    int begin = tokens.get(function + 2).start + 1;
+    int end = sql.indexOf('\'', begin);
+    if (end <= begin) {
+      return false;
+    }
+    String database = sql.substring(begin, end);
+    return database.matches("[A-Za-z0-9_]+") && !database.equalsIgnoreCase("system")
+        && sql.substring(end + 1, tokens.get(function + 3).start).isBlank();
   }
 
   private enum Kind { WORD, IDENTIFIER, OPEN, SEMICOLON, OTHER }
@@ -256,7 +344,11 @@ final class ReadOnlySql {
         }
         if (c != '\'') {
           // A quoted identifier is a name: a call of `url`(…) is still a call of url.
-          out.add(new Token(Kind.IDENTIFIER, unquote(sql.substring(i + 1, close)), i));
+          String name = sql.substring(i + 1, close);
+          if (name.indexOf('\\') >= 0) {
+            return "Use ordinary quoted identifiers so the connector can verify their names.";
+          }
+          out.add(new Token(Kind.IDENTIFIER, name, i));
         } else {
           out.add(new Token(Kind.OTHER, "'", i));
         }
@@ -320,10 +412,6 @@ final class ReadOnlySql {
 
   private static boolean isAsciiWordChar(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
-  }
-
-  private static String unquote(String name) {
-    return name.replace("\\", "");
   }
 
   private static String cut(String s) {

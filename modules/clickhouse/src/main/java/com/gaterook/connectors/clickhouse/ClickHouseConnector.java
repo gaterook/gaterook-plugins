@@ -73,7 +73,7 @@ public final class ClickHouseConnector implements Connector {
     try {
       ClickHouseConfig config = callConfig(call, cfg);
       if ("clickhouse_execute".equals(call.tool())) {
-        RowChange.statement(call.arguments());
+        RowChange.statement(call.arguments(), config.database());
         return Classification.mutation("Change rows in " + config.database() + ".");
       }
       if ("clickhouse_cancel_query".equals(call.tool())) {
@@ -104,7 +104,7 @@ public final class ClickHouseConnector implements Connector {
         String cancel = call.string("handle");
         boolean write = "clickhouse_execute".equals(call.tool());
         if (!write) validateHandle(cancel);
-        String action = write ? RowChange.statement(call.arguments()) : "Cancel active query " + cancel;
+        String action = write ? RowChange.statement(call.arguments(), config.database()) : "Cancel active query " + cancel;
         ObjectNode payload = NODES.objectNode().put("tool", call.tool()).put("connection", cfg.id())
             .put("version", cfg.version());
         payload.set("arguments", call.arguments().deepCopy());
@@ -264,7 +264,7 @@ public final class ClickHouseConnector implements Connector {
     Map<String, String> params;
     if (write) {
       config = config.forDatabase(args.path("database").asString(null), true);
-      sql = RowChange.statement(args);
+      sql = RowChange.statement(args, config.database());
       params = Map.of();
     } else {
       String handle = args.path("handle").asString("");

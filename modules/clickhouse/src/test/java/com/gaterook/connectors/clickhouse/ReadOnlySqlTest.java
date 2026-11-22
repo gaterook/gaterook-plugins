@@ -13,6 +13,34 @@ import org.junit.jupiter.api.Test;
 class ReadOnlySqlTest {
 
   @Test
+  void ordinaryQueriesAndExplanationsCannotReadServerQueryHistory() {
+    for (String table : List.of("processes", "query_log", "query_thread_log", "query_views_log",
+        "query_metric_log", "query_cache", "session_log", "text_log", "opentelemetry_span_log",
+        "processors_profile_log", "distributed_ddl_queue", "mutations", "text_log_1", "trace_log_3")) {
+      for (String source : List.of("system." + table, "\"system\".\"" + table + "\"", "`system`.`" + table + "`",
+          table)) {
+        String sql = "SELECT count() FROM " + source;
+        assertThat(ReadOnlySql.check(sql).ok()).as(source).isFalse();
+        assertThat(ReadOnlySql.checkQuery(sql).ok()).as(source).isFalse();
+      }
+    }
+    for (String source : List.of("loop('system', 'processes')", "loop(system.query_log)", "loop('query_log')",
+        "loop('system.text_log_2')", "eval('SELECT 1')")) {
+      assertThat(ReadOnlySql.checkQuery("SELECT * FROM " + source).ok()).as(source).isFalse();
+    }
+    for (String source : List.of("loop(numbers(2))", "loop('analytics', 'query_log')", "loop(analytics.events)",
+        "loop('events')")) {
+      assertThat(ReadOnlySql.checkQuery("SELECT * FROM " + source).ok()).as(source).isTrue();
+    }
+    assertThat(ReadOnlySql.check("SHOW PROCESSLIST").ok()).isFalse();
+    assertThat(ReadOnlySql.checkQuery("SELECT * FROM merge('system', 'query.*')").ok()).isFalse();
+    assertThat(ReadOnlySql.checkQuery("SELECT * FROM merge('analytics', 'events.*')").ok()).isTrue();
+    assertThat(ReadOnlySql.checkQuery("SELECT * FROM clusterAllReplicas('default', system.processes)").ok()).isFalse();
+    assertThat(ReadOnlySql.checkQuery("SELECT count() FROM analytics.query_log").ok()).isTrue();
+    assertThat(ReadOnlySql.checkQuery("SELECT 'system.query_log' FROM system.one").ok()).isTrue();
+  }
+
+  @Test
   void selectedDatabasesLimitTableSourcesIncludingJoinsAndSubqueries() {
     List<String> selected = List.of("analytics", "archive", "numbers");
     for (String sql : List.of("SELECT * FROM analytics.events", "SELECT * FROM `archive`.`events`",

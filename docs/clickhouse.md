@@ -42,6 +42,8 @@ Two things keep a query from changing anything. Before a statement leaves the co
 
 A connection with selected databases is held to them: a query is a SELECT, WITH … SELECT or EXPLAIN whose tables are in a selected database, dictionary and join lookups are refused because they can't be limited to those databases.
 
+Ordinary queries and explanations cannot read server-wide query logs, active processes or trace data. Use `clickhouse_running_queries` to see reads owned by this client and connection. The connector also rejects `merge()` without an explicit user database and identifier parameters that could select a server-wide history table. `loop()` requires a static table or a supported row generator, and `eval()` is unavailable.
+
 Every query carries `max_execution_time` (the connection's **Max execution time**, 30 seconds by default) and `max_result_rows` with `result_overflow_mode=break`, so a large result is cut rather than refused. The row limit is the smallest of the call's `limit` (100 when it gives none), the connection's **Max rows** (1,000 by default) and the environment's limit. Values the connector adds to a statement go as query parameters, never pasted into SQL. An answer larger than 8 MB is refused.
 
 ClickHouse's own refusal of a query (a syntax error, an unknown table, a missing privilege, the time limit) is a result the agent reads. Trouble reaching the server is an error GateRook counts against the connection.
