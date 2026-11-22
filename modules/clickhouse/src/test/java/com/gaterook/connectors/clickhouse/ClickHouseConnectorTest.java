@@ -341,17 +341,68 @@ class ClickHouseConnectorTest {
     assertThat(seen.getLast().getBody().utf8()).isEqualTo("EXPLAIN PIPELINE SELECT * FROM events WHERE site_id = 1");
     assertThat(plan.table().rows()).hasSize(2);
 
-    answer("{\"meta\":[],\"data\":[[\"q1\",\"etl\",12.5,\"9000000\",\"104857600\",\"INSERT INTO x SELECT …\"]],"
-        + "\"rows\":1}");
-    ToolResult running = connector.execute(TestCalls.call("clickhouse_running_queries", "{\"limit\":5}"),
-        TestCalls.local(server.getPort()), new TestCalls.Secrets(), new TestCalls.Context(false));
-    assertThat(seen.getLast().getBody().utf8()).contains("FROM system.processes").contains("queryID()")
-        .contains("LIMIT 6");
-    assertThat(running.table().rows()).hasSize(1);
+    var list = TestCalls.call("clickhouse_running_queries", "{}");
+    assertThatThrownBy(() -> connector.execute(list, TestCalls.local(server.getPort()), new TestCalls.Secrets(),
+        new TestCalls.Context(false))).hasMessageContaining("verified client");
+    ToolResult running = connector.execute(list, TestCalls.local(server.getPort()), new TestCalls.Secrets(),
+        scoped("caller-1", null));
+    assertThat(running.table().rows()).isEmpty();
+    assertThat(seen).hasSize(1);
 
     assertThatThrownBy(() -> connector.execute(TestCalls.call("clickhouse_explain",
         "{\"sql\":\"SHOW TABLES\"}"), TestCalls.local(server.getPort()), new TestCalls.Secrets(),
         new TestCalls.Context(false))).isInstanceOf(ConnectorException.class).hasMessageContaining("SELECT or WITH");
+  }
+
+  static TestCalls.Context scoped(String identity, JsonNode payload) {
+    return new TestCalls.Context(payload != null) {
+      @Override public java.util.Optional<String> callerScope() { return java.util.Optional.of(identity); }
+      @Override public java.util.Optional<JsonNode> approvedPayload() { return java.util.Optional.ofNullable(payload); }
+    };
+  }
+
+  @Test
+  void onlyTheApprovedRowChangeReachesTheSelectedDatabase() throws Exception {
+    ConnectionConfig cfg = selected("analytics", "archive");
+    var call = TestCalls.call("clickhouse_execute", """
+        {"database":"analytics","table":"events","operation":"insert","rows":[{"id":1,"message":"approved"}]}
+        """);
+    var other = TestCalls.call("clickhouse_execute", """
+        {"database":"archive","table":"events","operation":"delete","where":{"id":2}}
+        """);
+    var approval = connector.describeAction(call, cfg);
+    assertThatThrownBy(() -> connector.execute(call, cfg, new TestCalls.Secrets(), scoped("caller", null)))
+        .hasMessageContaining("approve");
+    var stale = approval.payload().deepCopy();
+    ((ObjectNode) stale).put("version", 0);
+    assertThatThrownBy(() -> connector.execute(call, cfg, new TestCalls.Secrets(), scoped("caller", stale)))
+        .hasMessageContaining("connection version");
+    assertThat(seen).isEmpty();
+    answer("");
+    assertThat(connector.execute(other, cfg, new TestCalls.Secrets(), scoped("caller", approval.payload()))
+        .structuredContent().path("accepted").asBoolean()).isTrue();
+    assertThat(seen).hasSize(1);
+    assertThat(seen.getFirst().getBody().utf8()).isEqualTo(approval.text()).contains("INSERT INTO", "approved");
+    assertThat(param(seen.getFirst(), "database")).isEqualTo("analytics");
+  }
+
+  @Test
+  void cancellationRequiresALiveHandleOfTheSameClientAndConnectionVersion() throws Exception {
+    ActiveQueries active = new ActiveQueries();
+    var cfg = TestCalls.local(server.getPort());
+    var caller = scoped("caller", null);
+    var read = active.begin(cfg, "analytics", caller);
+    try {
+      assertThat(active.list(cfg, scoped("other", null), 10).table().rows()).isEmpty();
+      assertThatThrownBy(() -> active.claim(read.handle(), cfg, scoped("other", null))).isInstanceOf(ConnectorException.class);
+      var changed = new ConnectionConfig(cfg.id(), cfg.name(), cfg.type(), cfg.env(), cfg.version()+1, cfg.config(),
+          cfg.secretFields(), cfg.metadata());
+      assertThatThrownBy(() -> active.claim(read.handle(), changed, caller)).isInstanceOf(ConnectorException.class);
+      assertThat(active.claim(read.handle(), cfg, caller)).isEqualTo(read);
+      assertThatThrownBy(() -> active.claim(read.handle(), cfg, caller)).isInstanceOf(ConnectorException.class);
+    } finally {
+      active.finish(read);
+    }
   }
 
   @Test

@@ -1,0 +1,84 @@
+package com.gaterook.connectors.clickhouse;
+
+import static com.gaterook.connectors.clickhouse.ClickHouseConnectorTest.scoped;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.gaterook.connector.api.ConnectionConfig;
+import com.gaterook.connector.api.ConnectorException;
+import com.gaterook.connector.api.ToolResult;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+
+/** A disposable local ClickHouse with analytics.events(id UInt64, value String) and the TestCalls login. */
+@EnabledIfSystemProperty(named = "clickhouse.testPort", matches = "[0-9]+")
+class ClickHouseServerIT {
+  private final ClickHouseConnector connector = new ClickHouseConnector();
+  private final ConnectionConfig cfg = TestCalls.local(Integer.getInteger("clickhouse.testPort"));
+  private final TestCalls.Secrets secrets = new TestCalls.Secrets();
+
+  @Test
+  void approvedInsertUpdateAndDeleteRunAgainstTheDatabase() throws Exception {
+    long id = System.nanoTime();
+    change("{\"table\":\"events\",\"operation\":\"insert\",\"rows\":[{\"id\":" + id + ",\"value\":\"start\"}]}");
+    assertThat(value(id)).isEqualTo("start");
+    change("{\"table\":\"events\",\"operation\":\"update\",\"set\":{\"value\":\"one ' quote\"},\"where\":{\"id\":" + id + "}}");
+    awaitValue(id, "one ' quote");
+    change("{\"table\":\"events\",\"operation\":\"delete\",\"where\":{\"id\":" + id + "}}");
+    awaitValue(id, "");
+  }
+
+  private void change(String arguments) throws Exception {
+    var call = TestCalls.call("clickhouse_execute", arguments);
+    var prepared = connector.prepare(call, cfg, secrets, scoped("client", null));
+    // A local, unsigned module gets the original approved arguments and its integrity-protected prepared state.
+    var approved = new TestCalls.Context(true) {
+      @Override public java.util.Optional<tools.jackson.databind.JsonNode> preparedState() {
+        return java.util.Optional.of(prepared.preparedState());
+      }
+    };
+    var result = connector.execute(call, cfg, secrets, approved);
+    assertThat(result.isError()).as(result.content().toString()).isFalse();
+  }
+
+  private String value(long id) throws Exception {
+    var read = TestCalls.call("clickhouse_query", "{\"sql\":\"SELECT value FROM events WHERE id = " + id + "\"}");
+    return connector.execute(read, cfg, secrets, scoped("client", null)).table().rows().path(0).path(0).asString("");
+  }
+
+  private void awaitValue(long id, String expected) throws Exception {
+    for (int i = 0; i < 80; i++) {
+      if (expected.equals(value(id))) return;
+      Thread.sleep(100);
+    }
+    assertThat(value(id)).isEqualTo(expected);
+  }
+
+  @Test
+  void onlyTheSubmittingClientCanCancelItsLiveRead() throws Exception {
+    var slow = TestCalls.call("clickhouse_query", "{\"sql\":\"SELECT sleepEachRow(0.1) FROM numbers(20)\"}");
+    var list = TestCalls.call("clickhouse_running_queries", "{}");
+    try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+      var reading = executor.submit(() -> connector.execute(slow, cfg, secrets, scoped("first", null)));
+      String handle = "";
+      for (int i = 0; i < 50 && handle.isEmpty(); i++) {
+        Thread.sleep(20);
+        handle = connector.execute(list, cfg, secrets, scoped("first", null)).table().rows().path(0).path(0).asString("");
+      }
+      assertThat(handle).isNotEmpty();
+      assertThat(connector.execute(list, cfg, secrets, scoped("second", null)).table().rows()).isEmpty();
+      var cancel = TestCalls.call("clickhouse_cancel_query", "{\"handle\":\"" + handle + "\"}");
+      var approval = connector.prepare(cancel, cfg, secrets, scoped("first", null)).preview().payload();
+      assertThatThrownBy(() -> connector.execute(cancel, cfg, secrets, scoped("second", approval)))
+          .isInstanceOf(ConnectorException.class);
+      var result = connector.execute(cancel, cfg, secrets, scoped("first", approval));
+      assertThat(result.isError()).as(result.content().toString()).isFalse();
+      ToolResult stopped = reading.get(6, TimeUnit.SECONDS);
+      assertThat(stopped.isError()).isTrue();
+      assertThatThrownBy(() -> connector.execute(cancel, cfg, secrets, scoped("first", approval)))
+          .isInstanceOf(ConnectorException.class);
+    }
+  }
+}
