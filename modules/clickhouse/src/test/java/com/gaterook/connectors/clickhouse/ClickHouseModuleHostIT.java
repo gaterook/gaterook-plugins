@@ -134,6 +134,35 @@ class ClickHouseModuleHostIT {
   }
 
   @Test
+  void aLocallyInstalledModuleExecutesOnlyThePreparedAndHumanApprovedWrite() throws Exception {
+    serve("");
+    start();
+    var insert = call("clickhouse_execute", """
+        {"table":"events","operation":"insert","rows":[{"id":17,"value":"reviewed"}]}
+        """);
+    var message = new Messages.Prepare(GENERATION, "ct_prepare", insert, connection(), 5000, DEV, null, null, grant());
+    var prepared = WireCodec.prepared(await(peer.request(Gpp.CONNECTOR_PREPARE, message.write()), Duration.ofSeconds(10)));
+    assertThat(prepared.preview().text()).contains("INSERT INTO", "reviewed");
+    var changed = call("clickhouse_execute", """
+        {"table":"events","operation":"insert","rows":[{"id":18,"value":"different"}]}
+        """);
+    for (var rejected : List.of(new Messages.Execute(GENERATION, "ct_bypass", insert, connection(), 10000, true,
+        null, prepared.preparedState(), null, DEV, null, null, grant()),
+        new Messages.Execute(GENERATION, "ct_other", changed, connection(), 10000, true,
+            "approval-1", prepared.preparedState(), null, DEV, null, null, grant()))) {
+      assertThatThrownBy(() -> await(peer.request(Gpp.CONNECTOR_EXECUTE, rejected.write()), Duration.ofSeconds(10)))
+          .isInstanceOf(IllegalStateException.class).hasMessageContaining("approv");
+    }
+    assertThat(server.getRequestCount()).isZero();
+    var approved = new Messages.Execute(GENERATION, "ct_approved", insert, connection(), 10000, true,
+        "approval-1", prepared.preparedState(), null, DEV, null, null, grant());
+    var result = await(peer.request(Gpp.CONNECTOR_EXECUTE, approved.write()), Duration.ofSeconds(10));
+    assertThat(WireCodec.result(result).isError()).isFalse();
+    assertThat(server.takeRequest(2, TimeUnit.SECONDS).getBody().utf8()).isEqualTo(prepared.preview().text());
+    assertThat(server.getRequestCount()).isOne();
+  }
+
+  @Test
   void theDatabasesOfAServerAreListedForTheConnectionForm() throws Exception {
     serve("{\"meta\":[],\"data\":[[\"analytics\"],[\"archive\"]],\"rows\":2}");
     password = "cnry-ch-discovery-31f0";
