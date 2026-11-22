@@ -350,3 +350,5 @@ mvn -B -ntp -f examples/hello/pom.xml package
 - Files are written under `ctx.workDir()` only.
 - The JAR holds none of the packages the host provides, and no nested JARs.
 - `module.json` and the build agree on the version, and a changed package gets a higher one.
+
+A tool can set the boolean `x-requires-human-approval` on its input schema to request an approval even when an older endpoint configuration selected Bypass. The module also checks the approval ID before performing the operation.

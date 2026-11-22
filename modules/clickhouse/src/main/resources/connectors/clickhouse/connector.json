@@ -259,6 +259,7 @@
       "title": "Change table rows",
       "description": "Insert rows, or update or delete rows matching every equality in where. A person approves the exact statement.",
       "inputSchema": {
+        "x-requires-human-approval": true,
         "type": "object",
         "additionalProperties": false,
         "required": [
@@ -361,6 +362,7 @@
       "title": "Cancel an active query",
       "description": "Cancels one active read submitted by this client and connection. A person approves the handle.",
       "inputSchema": {
+        "x-requires-human-approval": true,
         "type": "object",
         "additionalProperties": false,
         "required": [
