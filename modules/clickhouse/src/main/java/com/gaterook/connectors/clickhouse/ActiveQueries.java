@@ -8,12 +8,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import tools.jackson.databind.node.ArrayNode;
 
 /** Only queries submitted by this module are addressable. Server identifiers stay inside the module. */
 final class ActiveQueries {
   private record Owner(String connection, long version, String client) {}
-  record Entry(String handle, String serverId, String database, long started, Owner owner) {}
+  /** A read this module sent; {@code ended} opens when its call has its answer. */
+  record Entry(String handle, String serverId, String database, long started, Owner owner, CountDownLatch ended) {}
   private final Map<String, Entry> entries = new LinkedHashMap<>();
 
   synchronized Entry begin(ConnectionConfig cfg, String database, ExecContext ctx) throws ConnectorException {
@@ -23,13 +25,15 @@ final class ActiveQueries {
     }
     String client = ctx.callerScope().filter(scope -> !scope.isBlank()).orElse(null);
     var query = new Entry(UUID.randomUUID().toString(), client == null ? null : "gaterook-" + UUID.randomUUID(),
-        database, System.nanoTime(), new Owner(cfg.id(), cfg.version(), client));
+        database, System.nanoTime(), new Owner(cfg.id(), cfg.version(), client), new CountDownLatch(1));
     entries.put(query.handle(), query);
     return query;
   }
 
   synchronized void finish(Entry query) {
-    if (query != null) entries.remove(query.handle(), query);
+    if (query == null) return;
+    entries.remove(query.handle(), query);
+    query.ended().countDown();
   }
 
   private static Owner owner(ConnectionConfig cfg, ExecContext ctx) throws ConnectorException {
@@ -58,12 +62,6 @@ final class ActiveQueries {
     if (q == null || !q.owner().equals(caller)) {
       throw ConnectorException.denied("This query is no longer active for this connection and client.");
     }
-    return q;
-  }
-
-  synchronized Entry claim(String handle, ConnectionConfig cfg, ExecContext ctx) throws ConnectorException {
-    Entry q = require(handle, cfg, ctx);
-    entries.remove(handle);
     return q;
   }
 }

@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.ArrayNode;
@@ -46,6 +47,10 @@ public final class ClickHouseConnector implements Connector {
       + "limits. Remove readonly from the profile and grant the user only SELECT: GateRook makes each read read-only "
       + "itself. To keep readonly=1, make allow_ddl, max_execution_time, max_result_rows and result_overflow_mode "
       + "CHANGEABLE_IN_READONLY.";
+  /** A cancellation refused with code 164: the profile's readonly = 1 refuses the one setting a cancellation adds. */
+  private static final String CANCEL_READONLY = "This user's profile sets readonly, which refuses "
+      + "replace_running_query, the setting GateRook cancels a read with. Make replace_running_query "
+      + "CHANGEABLE_IN_READONLY for this user, or remove readonly from the profile.";
   private final ActiveQueries active = new ActiveQueries();
 
   private final ConnectorManifest manifest;
@@ -265,28 +270,43 @@ public final class ClickHouseConnector implements Connector {
       throw ConnectorException.denied("The arguments differ from the approved action.");
     }
     ClickHouseConfig config = ClickHouseConfig.of(cfg);
-    boolean write = "clickhouse_execute".equals(call.tool());
-    String sql;
-    Map<String, String> params;
-    if (write) {
-      config = config.forDatabase(args.path("database").asString(null), true);
-      sql = RowChange.statement(args, config.database());
-      params = Map.of();
-    } else {
-      String handle = args.path("handle").asString("");
-      validateHandle(handle);
-      var query = active.claim(handle, cfg, ctx);
-      config = config.forDatabase(query.database(), true);
-      sql = "KILL QUERY WHERE query_id = {id:String} AND user = currentUser() AND is_initial_query = 1 SYNC";
-      params = Map.of("id", query.serverId());
+    if (!"clickhouse_execute".equals(call.tool())) {
+      return cancel(args.path("handle").asString(""), config, cfg, secrets, ctx);
     }
-    var result = new ClickHouseClient(config, secrets, ctx).change(sql, params);
+    config = config.forDatabase(args.path("database").asString(null), true);
+    var result = new ClickHouseClient(config, secrets, ctx).change(RowChange.statement(args, config.database()),
+        Map.of());
     if (!result.ok()) return ToolResult.error("ClickHouse refused the action (code " + result.failure().code() + ").");
-    if (!write && result.table().rows().valueStream().noneMatch(row -> "finished".equals(row.path(0).asString("")))) {
-      return ToolResult.error("ClickHouse did not confirm cancellation of this query.");
+    return ToolResult.json(NODES.objectNode().put("accepted", true), "ClickHouse accepted the row change.");
+  }
+
+  /**
+   * Stops this client's read without a grant on system tables ({@link ClickHouseClient#replace}). Only the read's own
+   * end confirms it: the replacement also succeeds when it reaches a server that doesn't run the read, such as another
+   * replica behind the same address, or arrives before the read does, so it goes again until the read ends.
+   */
+  private ToolResult cancel(String handle, ClickHouseConfig config, ConnectionConfig cfg, SecretResolver secrets,
+      ExecContext ctx) throws ConnectorException {
+    validateHandle(handle);
+    var query = active.require(handle, cfg, ctx);
+    var client = new ClickHouseClient(config.forDatabase(query.database(), true), secrets, ctx);
+    long until = System.nanoTime() + Math.clamp(ctx.remaining().minusMillis(200).toNanos(), 0, 5_000_000_000L);
+    try {
+      do {
+        var stop = client.replace(query.serverId());
+        if (!stop.ok()) {
+          return ToolResult.error(stop.failure().code() == ClickHouseClient.READONLY ? CANCEL_READONLY
+              : "ClickHouse refused the action (code " + stop.failure().code() + ").");
+        }
+        if (query.ended().await(500, TimeUnit.MILLISECONDS)) {
+          return ToolResult.json(NODES.objectNode().put("accepted", true), "The query has stopped.");
+        }
+      } while (System.nanoTime() < until);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw ConnectorException.timeout("The call was cancelled.");
     }
-    return ToolResult.json(NODES.objectNode().put("accepted", true),
-        write ? "ClickHouse accepted the row change." : "ClickHouse cancelled the query.");
+    return ToolResult.error("ClickHouse did not confirm cancellation of this query.");
   }
 
   private static void validateHandle(String handle) throws ConnectorException {

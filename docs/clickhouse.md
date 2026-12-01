@@ -27,12 +27,13 @@ CREATE USER agent IDENTIFIED BY 'choose-a-password';
 GRANT SELECT ON analytics.* TO agent;
 ```
 
-A profile that sets `readonly` refuses settings that every read carries, and the test says so: `readonly = 2` refuses `readonly=1`, and `readonly = 1` refuses `allow_ddl`, `max_execution_time`, `max_result_rows` and `result_overflow_mode`. To keep `readonly = 1`, let the user change those four. ClickHouse accepts `CHANGEABLE_IN_READONLY` only when the server's `settings_constraints_replace_previous` is on, as its default configuration has it.
+A profile that sets `readonly` refuses settings that every read carries, and the test says so: `readonly = 2` refuses `readonly=1`, and `readonly = 1` refuses `allow_ddl`, `max_execution_time`, `max_result_rows` and `result_overflow_mode`. To keep `readonly = 1`, let the user change those four, and `replace_running_query`, which a [cancellation](#approved-operations) adds. ClickHouse accepts `CHANGEABLE_IN_READONLY` only when the server's `settings_constraints_replace_previous` is on, as its default configuration has it.
 
 ```sql
 CREATE USER agent IDENTIFIED BY 'choose-a-password' SETTINGS readonly = 1,
   allow_ddl CHANGEABLE_IN_READONLY, max_execution_time CHANGEABLE_IN_READONLY,
-  max_result_rows CHANGEABLE_IN_READONLY, result_overflow_mode CHANGEABLE_IN_READONLY;
+  max_result_rows CHANGEABLE_IN_READONLY, result_overflow_mode CHANGEABLE_IN_READONLY,
+  replace_running_query CHANGEABLE_IN_READONLY;
 GRANT SELECT ON analytics.* TO agent;
 ```
 
@@ -61,7 +62,7 @@ ClickHouse's own refusal of a query (a syntax error, an unknown table, a missing
 
 `clickhouse_execute` inserts up to 100 JSON rows into one table, or updates and deletes rows matching every named column in `where`. Use Operation `update` with a `set` object or Operation `delete` with a `where` object. Equality filters are mandatory for updates and deletes. The approval shows the generated statement, the database and the supplied values. ClickHouse may finish an accepted ALTER mutation asynchronously.
 
-`clickhouse_cancel_query` accepts a handle from `clickhouse_running_queries`. GateRook checks the submitting client and connection revision again after approval, then sends a synchronous cancellation for the server query it created. Handles expire when the read ends or the module restarts. A call without a verified client identity cannot list or cancel queries.
+`clickhouse_cancel_query` accepts a handle from `clickhouse_running_queries`. GateRook checks the submitting client and connection revision again after approval, then stops the server query it created: it sends `SELECT 1`, with `readonly=1`, under the query id it gave the read, which it never shows, and with `replace_running_query=1`. ClickHouse cancels a running query of the same user with that id and refuses one of another user. The user therefore needs no grant on system tables; `SELECT` on `system.processes` would show it the text of every query running on the server. The tool says the query has stopped only once the read has ended. On a service with several replicas behind one address, the cancellation can reach a replica that doesn't run the read: the tool then says ClickHouse didn't confirm it, the handle stays, and the read runs until it ends or reaches its time limit. Handles expire when the read ends or the module restarts. A call without a verified client identity cannot list or cancel queries.
 
 ## Verify
 
@@ -71,4 +72,4 @@ The module's tests run against a stand-in for ClickHouse's HTTP interface in the
 mvn -B -ntp -pl modules/clickhouse verify
 ```
 
-To include the live `ClickHouseServerIT` checks, run [`server-it.sql`](../modules/clickhouse/src/test/resources/server-it.sql) as an administrator on a disposable local ClickHouse and supply `-Dclickhouse.testPort=<port>` of its HTTP interface. The script creates database `analytics` with table `events`, the test login in `TestCalls` and three readers with its password. The suite verifies row changes, isolation between two clients sharing the login, cancellation on the server and rejection after the query ends, that a reader set up as above passes **Test connection** and runs every read, and that a profile with `readonly = 2` is told what to change.
+To include the live `ClickHouseServerIT` checks, run [`server-it.sql`](../modules/clickhouse/src/test/resources/server-it.sql) as an administrator on a disposable local ClickHouse and supply `-Dclickhouse.testPort=<port>` of its HTTP interface. The script creates database `analytics` with table `events`, the test login in `TestCalls` and three readers with its password, none with a grant on system tables. The suite verifies row changes, isolation between two clients sharing the login, cancellation on the server and rejection after the query ends, that readers set up as above cancel their own reads and ClickHouse refuses another login's cancellation, that a reader set up as above passes **Test connection** and runs every read, and that a profile with `readonly = 2` is told what to change.

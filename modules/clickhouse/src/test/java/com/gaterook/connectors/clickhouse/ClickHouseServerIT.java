@@ -11,6 +11,8 @@ import com.gaterook.connector.api.PolicyView;
 import com.gaterook.connector.api.TestResult;
 import com.gaterook.connector.api.ToolResult;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
@@ -83,18 +85,16 @@ class ClickHouseServerIT {
     assertThat(value(id)).isEqualTo(expected);
   }
 
+  /** A read that reports progress and runs until a time limit unless something stops it. */
+  private static final String LONG_READ = "SELECT sum(number) FROM numbers(100000000000)";
+
   @Test
   void onlyTheSubmittingClientCanCancelItsLiveRead() throws Exception {
-    var slow = TestCalls.call("clickhouse_query", "{\"sql\":\"SELECT sleepEachRow(0.1) FROM numbers(20)\"}");
+    var slow = TestCalls.call("clickhouse_query", "{\"sql\":\"" + LONG_READ + "\"}");
     var list = TestCalls.call("clickhouse_running_queries", "{}");
     try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
       var reading = executor.submit(() -> connector.execute(slow, cfg, secrets, scoped("first", null)));
-      String handle = "";
-      for (int i = 0; i < 50 && handle.isEmpty(); i++) {
-        Thread.sleep(20);
-        handle = connector.execute(list, cfg, secrets, scoped("first", null)).table().rows().path(0).path(0).asString("");
-      }
-      assertThat(handle).isNotEmpty();
+      String handle = handle(cfg, "first");
       assertThat(connector.execute(list, cfg, secrets, scoped("second", null)).table().rows()).isEmpty();
       var cancel = TestCalls.call("clickhouse_cancel_query", "{\"handle\":\"" + handle + "\"}");
       var approval = connector.prepare(cancel, cfg, secrets, scoped("first", null)).preview().payload();
@@ -103,10 +103,60 @@ class ClickHouseServerIT {
       var result = connector.execute(cancel, cfg, secrets, scoped("first", approval));
       assertThat(result.isError()).as(result.content().toString()).isFalse();
       ToolResult stopped = reading.get(6, TimeUnit.SECONDS);
-      assertThat(stopped.isError()).isTrue();
+      assertThat(stopped.content().getFirst().text()).contains("code 394");
       assertThatThrownBy(() -> connector.execute(cancel, cfg, secrets, scoped("first", approval)))
           .isInstanceOf(ConnectorException.class);
     }
+  }
+
+  @Test
+  void readersWithNoGrantOnSystemTablesCancelTheirOwnReads() throws Exception {
+    for (String user : List.of("gw_select", "gw_readonly")) {
+      ConnectionConfig reader = as(user);
+      try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+        var reading = executor.submit(() -> connector.execute(TestCalls.call("clickhouse_query",
+            "{\"sql\":\"" + LONG_READ + "\"}"), reader, secrets, scoped("reader", null)));
+        var cancel = TestCalls.call("clickhouse_cancel_query", "{\"handle\":\"" + handle(reader, "reader") + "\"}");
+        var approval = connector.prepare(cancel, reader, secrets, scoped("reader", null)).preview().payload();
+        ToolResult result = connector.execute(cancel, reader, secrets, scoped("reader", approval));
+        assertThat(result.isError()).as(user + ": " + result.content()).isFalse();
+        assertThat(reading.get(6, TimeUnit.SECONDS).content().getFirst().text()).as(user).contains("code 394");
+      }
+    }
+  }
+
+  @Test
+  void clickHouseLetsOnlyTheSendingLoginReplaceARead() throws Exception {
+    String id = "gaterook-" + UUID.randomUUID();
+    ClickHouseClient owner = client("gw_select");
+    owner.identify(id);
+    try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+      var reading = executor.submit(() -> owner.query(LONG_READ, Map.of(), 1));
+      Thread.sleep(1000); // A local server has registered the read long before.
+      ClickHouseClient.Answer other = client("gw_readonly").replace(id);
+      assertThat(other.ok()).isFalse();
+      // QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING: the read goes on.
+      assertThat(other.failure().code()).as(other.failure().message()).isEqualTo(216);
+      assertThat(reading.isDone()).isFalse();
+      assertThat(client("gw_select").replace(id).ok()).isTrue();
+      assertThat(reading.get(5, TimeUnit.SECONDS).failure().code()).isEqualTo(394); // QUERY_WAS_CANCELLED
+    }
+  }
+
+  private ClickHouseClient client(String user) throws ConnectorException {
+    return new ClickHouseClient(ClickHouseConfig.of(as(user)), secrets, new TestCalls.Context(false));
+  }
+
+  /** The handle of the client's one active read, as soon as the connector lists it. */
+  private String handle(ConnectionConfig connection, String client) throws Exception {
+    var list = TestCalls.call("clickhouse_running_queries", "{}");
+    for (int i = 0; i < 50; i++) {
+      String handle = connector.execute(list, connection, secrets, scoped(client, null)).table().rows().path(0)
+          .path(0).asString("");
+      if (!handle.isEmpty()) return handle;
+      Thread.sleep(20);
+    }
+    throw new AssertionError("the read was never listed");
   }
 
   @Test

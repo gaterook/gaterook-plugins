@@ -14,10 +14,19 @@ import com.gaterook.connector.api.ToolResult;
 import java.net.InetAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import mockwebserver3.Dispatcher;
 import mockwebserver3.MockResponse;
 import mockwebserver3.MockWebServer;
@@ -395,14 +404,126 @@ class ClickHouseConnectorTest {
     var read = active.begin(cfg, "analytics", caller);
     try {
       assertThat(active.list(cfg, scoped("other", null), 10).table().rows()).isEmpty();
-      assertThatThrownBy(() -> active.claim(read.handle(), cfg, scoped("other", null))).isInstanceOf(ConnectorException.class);
+      assertThatThrownBy(() -> active.require(read.handle(), cfg, scoped("other", null)))
+          .isInstanceOf(ConnectorException.class);
       var changed = new ConnectionConfig(cfg.id(), cfg.name(), cfg.type(), cfg.env(), cfg.version()+1, cfg.config(),
           cfg.secretFields(), cfg.metadata());
-      assertThatThrownBy(() -> active.claim(read.handle(), changed, caller)).isInstanceOf(ConnectorException.class);
-      assertThat(active.claim(read.handle(), cfg, caller)).isEqualTo(read);
-      assertThatThrownBy(() -> active.claim(read.handle(), cfg, caller)).isInstanceOf(ConnectorException.class);
+      assertThatThrownBy(() -> active.require(read.handle(), changed, caller)).isInstanceOf(ConnectorException.class);
+      assertThat(active.require(read.handle(), cfg, caller)).isEqualTo(read);
+      assertThat(read.ended().getCount()).isOne();
     } finally {
       active.finish(read);
+    }
+    assertThat(read.ended().getCount()).isZero();
+    assertThatThrownBy(() -> active.require(read.handle(), cfg, caller)).isInstanceOf(ConnectorException.class);
+  }
+
+  /** A fake server that holds every read until {@code release} opens and answers a replacement with {@code replace}. */
+  private void holdReads(CountDownLatch release, Supplier<MockResponse> replace) {
+    server.setDispatcher(new Dispatcher() {
+      @Override
+      public MockResponse dispatch(RecordedRequest request) {
+        seen.add(request);
+        if ("1".equals(param(request, "replace_running_query"))) return replace.get();
+        try {
+          release.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+        return new MockResponse.Builder().code(500).addHeader("X-ClickHouse-Exception-Code", 394)
+            .body("Code: 394. DB::Exception: Query was cancelled. (QUERY_WAS_CANCELLED)").build();
+      }
+    });
+  }
+
+  private static MockResponse selectOne() {
+    return new MockResponse.Builder().code(200).body("{\"meta\":[],\"data\":[[1]],\"rows\":1}").build();
+  }
+
+  /** The handle of the caller's one active read, as soon as the connector lists it. */
+  private String handle(ConnectionConfig cfg, String caller) throws Exception {
+    for (int i = 0; i < 100; i++) {
+      String handle = connector.execute(TestCalls.call("clickhouse_running_queries", "{}"), cfg,
+          new TestCalls.Secrets(), scoped(caller, null)).table().rows().path(0).path(0).asString("");
+      if (!handle.isEmpty()) return handle;
+      Thread.sleep(10);
+    }
+    throw new AssertionError("the read was never listed");
+  }
+
+  private Future<ToolResult> read(ExecutorService executor, ConnectionConfig cfg) {
+    return executor.submit(() -> connector.execute(TestCalls.call("clickhouse_query",
+        "{\"sql\":\"SELECT count() FROM events\"}"), cfg, new TestCalls.Secrets(), scoped("caller", null)));
+  }
+
+  @Test
+  void aCancellationReplacesTheReadUnderItsQueryIdAndWaitsForTheReadToEnd() throws Exception {
+    var stopped = new CountDownLatch(1);
+    holdReads(stopped, () -> {
+      stopped.countDown();
+      return selectOne();
+    });
+    var cfg = TestCalls.local(server.getPort());
+    try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+      var reading = read(executor, cfg);
+      String handle = handle(cfg, "caller");
+      var cancel = TestCalls.call("clickhouse_cancel_query", "{\"handle\":\"" + handle + "\"}");
+      var approval = connector.describeAction(cancel, cfg).payload();
+
+      ToolResult result = connector.execute(cancel, cfg, new TestCalls.Secrets(), scoped("caller", approval));
+
+      assertThat(result.isError()).as(result.content().toString()).isFalse();
+      assertThat(reading.get(5, TimeUnit.SECONDS).content().getFirst().text()).contains("code 394");
+      RecordedRequest sent = seen.stream().filter(r -> param(r, "replace_running_query") == null).findFirst()
+          .orElseThrow();
+      RecordedRequest replace = seen.stream().filter(r -> param(r, "replace_running_query") != null).findFirst()
+          .orElseThrow();
+      assertThat(replace.getBody().utf8()).isEqualTo("SELECT 1");
+      assertThat(param(replace, "query_id")).isEqualTo(param(sent, "query_id")).startsWith("gaterook-")
+          .doesNotContain(handle);
+      assertThat(param(replace, "readonly")).isEqualTo("1");
+      assertThat(param(replace, "database")).isEqualTo("analytics");
+      // The handle ends with the read, so the same approval stops nothing more.
+      assertThatThrownBy(() -> connector.execute(cancel, cfg, new TestCalls.Secrets(), scoped("caller", approval)))
+          .isInstanceOf(ConnectorException.class);
+    }
+  }
+
+  @Test
+  void aRefusedOrUnfollowedCancellationIsNotConfirmedAndTheHandleStays() throws Exception {
+    var release = new CountDownLatch(1);
+    var refusals = new ConcurrentLinkedQueue<>(List.of(new MockResponse.Builder().code(500)
+        .addHeader("X-ClickHouse-Exception-Code", 164).body("Code: 164. DB::Exception: Cannot modify "
+            + "'replace_running_query' setting in readonly mode. (READONLY)").build()));
+    // After the refusal ClickHouse accepts every replacement, and the read goes on: another replica runs it.
+    holdReads(release, () -> Optional.ofNullable(refusals.poll()).orElseGet(ClickHouseConnectorTest::selectOne));
+    var cfg = TestCalls.local(server.getPort());
+    try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+      var reading = read(executor, cfg);
+      String handle = handle(cfg, "caller");
+      var cancel = TestCalls.call("clickhouse_cancel_query", "{\"handle\":\"" + handle + "\"}");
+      var approval = connector.describeAction(cancel, cfg).payload();
+
+      ToolResult refused = connector.execute(cancel, cfg, new TestCalls.Secrets(), scoped("caller", approval));
+      assertThat(refused.content().getFirst().text()).contains("replace_running_query CHANGEABLE_IN_READONLY");
+
+      var hurried = new TestCalls.Context(true) {
+        private final Instant deadline = Instant.now().plusMillis(1300);
+        @Override public Optional<String> callerScope() { return Optional.of("caller"); }
+        @Override public Optional<JsonNode> approvedPayload() { return Optional.of(approval); }
+        @Override public Instant deadline() { return deadline; }
+      };
+      ToolResult unconfirmed = connector.execute(cancel, cfg, new TestCalls.Secrets(), hurried);
+      assertThat(unconfirmed.content().getFirst().text())
+          .isEqualTo("ClickHouse did not confirm cancellation of this query.");
+      // Sent again while the read went on: the refused one, then at least two that ClickHouse accepted.
+      assertThat(seen.stream().filter(r -> param(r, "replace_running_query") != null)).hasSizeGreaterThanOrEqualTo(3);
+      assertThat(handle(cfg, "caller")).isEqualTo(handle);
+
+      release.countDown();
+      reading.get(5, TimeUnit.SECONDS);
+      assertThatThrownBy(() -> connector.execute(cancel, cfg, new TestCalls.Secrets(), scoped("caller", approval)))
+          .isInstanceOf(ConnectorException.class);
     }
   }
 

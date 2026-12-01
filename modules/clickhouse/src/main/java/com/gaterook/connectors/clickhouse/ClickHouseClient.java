@@ -72,6 +72,7 @@ final class ClickHouseClient {
   private final ExecContext ctx;
   private String password;
   private String queryId;
+  private boolean replace;
 
   ClickHouseClient(ClickHouseConfig config, SecretResolver secrets, ExecContext ctx) {
     this.config = config;
@@ -99,6 +100,17 @@ final class ClickHouseClient {
 
   void identify(String id) {
     queryId = id;
+  }
+
+  /**
+   * Stops this module's own read {@code serverId}: {@code SELECT 1}, read-only, under the read's query id with
+   * {@code replace_running_query=1}. ClickHouse cancels a running query of the same user with that id and answers once
+   * it has stopped; another user's query with that id is refused. It reads no system table, so it needs no grant.
+   */
+  Answer replace(String serverId) throws ConnectorException {
+    identify(serverId);
+    replace = true;
+    return query("SELECT 1", Map.of(), 1);
   }
 
   /** Only a statement generated from an approved structured action reaches this path. */
@@ -202,6 +214,7 @@ final class ClickHouseClient {
     } else if (ctx.callId() != null && ctx.callId().matches("[A-Za-z0-9_-]{1,64}")) {
       q.append("&query_id=").append(enc("gaterook-" + ctx.callId()));
     }
+    if (replace) q.append("&replace_running_query=1");
     for (Map.Entry<String, String> p : params.entrySet()) {
       q.append("&param_").append(enc(p.getKey())).append('=').append(enc(p.getValue()));
     }
