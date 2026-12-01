@@ -20,10 +20,19 @@ A connection is one ClickHouse server or ClickHouse Cloud service:
 
 **TLS** is on by default. Without TLS the connector reaches only a private address that the connection's environment allows in its policy (`http.allowedPrivateRanges`); **Test connection** then names the range to allow. Cloud metadata, link-local addresses and GateRook's own ports are never reachable, and redirects aren't followed.
 
-**Test connection** runs one query, reports the ClickHouse version and the user, checks each selected database and reads the user's grants. A user that may also write (`INSERT`, `ALTER`, `DROP` and the like) gets a warning: the connector sends `readonly=1` with each read. A user that can only read is the better guard for prod. A user whose own profile sets `readonly=1` can't be used, because that setting also forbids the limits GateRook sends with every query; the test says so. Give such a user `readonly=2`: it may read and set limits, and never write.
+**Test connection** runs one query, reports the ClickHouse version and the user, checks each selected database and reads the user's grants. A user that may also write (`INSERT`, `ALTER`, `DROP` and the like) gets a warning: the connector sends `readonly=1` with each read. A user that can only read is the better guard for prod. Grant it `SELECT` and leave `readonly` out of its profile:
 
 ```sql
-CREATE USER agent IDENTIFIED BY 'choose-a-password' SETTINGS readonly = 2;
+CREATE USER agent IDENTIFIED BY 'choose-a-password';
+GRANT SELECT ON analytics.* TO agent;
+```
+
+A profile that sets `readonly` refuses settings that every read carries, and the test says so: `readonly = 2` refuses `readonly=1`, and `readonly = 1` refuses `allow_ddl`, `max_execution_time`, `max_result_rows` and `result_overflow_mode`. To keep `readonly = 1`, let the user change those four. ClickHouse accepts `CHANGEABLE_IN_READONLY` only when the server's `settings_constraints_replace_previous` is on, as its default configuration has it.
+
+```sql
+CREATE USER agent IDENTIFIED BY 'choose-a-password' SETTINGS readonly = 1,
+  allow_ddl CHANGEABLE_IN_READONLY, max_execution_time CHANGEABLE_IN_READONLY,
+  max_result_rows CHANGEABLE_IN_READONLY, result_overflow_mode CHANGEABLE_IN_READONLY;
 GRANT SELECT ON analytics.* TO agent;
 ```
 
@@ -62,4 +71,4 @@ The module's tests run against a stand-in for ClickHouse's HTTP interface in the
 mvn -B -ntp -pl modules/clickhouse verify
 ```
 
-To include the live `ClickHouseServerIT` checks, supply `-Dclickhouse.testPort=<port>` for a disposable local ClickHouse with database `analytics`, table `events(id UInt64, value String) ENGINE=MergeTree ORDER BY id`, and the test login in `TestCalls`. The suite verifies row changes, isolation between two clients sharing the login, cancellation on the server and rejection after the query ends.
+To include the live `ClickHouseServerIT` checks, run [`server-it.sql`](../modules/clickhouse/src/test/resources/server-it.sql) as an administrator on a disposable local ClickHouse and supply `-Dclickhouse.testPort=<port>` of its HTTP interface. The script creates database `analytics` with table `events`, the test login in `TestCalls` and three readers with its password. The suite verifies row changes, isolation between two clients sharing the login, cancellation on the server and rejection after the query ends, that a reader set up as above passes **Test connection** and runs every read, and that a profile with `readonly = 2` is told what to change.

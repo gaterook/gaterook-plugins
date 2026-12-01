@@ -296,7 +296,8 @@ class ClickHouseConnectorTest {
     assertThat(auth.content().getFirst().text()).isEqualTo("ClickHouse rejected the user or the password. Test the "
         + "connection.");
     assertThat(timeout.content().getFirst().text()).startsWith("The query ran longer than 20 s");
-    assertThat(readonly.content().getFirst().text()).contains("readonly=2");
+    assertThat(readonly.content().getFirst().text()).contains("Remove readonly from the profile")
+        .contains("CHANGEABLE_IN_READONLY");
   }
 
   @Test
@@ -436,5 +437,8 @@ class ClickHouseConnectorTest {
         new TestCalls.Context(false));
     assertThat(ro.ok()).isFalse();
     assertThat(ro.error().code()).isEqualTo("readonly-profile");
+    // ClickHouse's answer to a profile with readonly = 2: the advice must not be readonly = 2 again.
+    assertThat(ro.error().message()).contains("readonly=2 refuses readonly=1")
+        .contains("Remove readonly from the profile").doesNotContain("Give the user readonly=2");
   }
 }

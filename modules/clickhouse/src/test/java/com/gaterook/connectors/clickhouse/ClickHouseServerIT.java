@@ -8,14 +8,16 @@ import com.gaterook.connector.api.Classification;
 import com.gaterook.connector.api.ConnectionConfig;
 import com.gaterook.connector.api.ConnectorException;
 import com.gaterook.connector.api.PolicyView;
+import com.gaterook.connector.api.TestResult;
 import com.gaterook.connector.api.ToolResult;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import tools.jackson.databind.node.ObjectNode;
 
-/** A disposable local ClickHouse with analytics.events(id UInt64, value String) and the TestCalls login. */
+/** A disposable local ClickHouse set up by src/test/resources/server-it.sql: analytics.events and its logins. */
 @EnabledIfSystemProperty(named = "clickhouse.testPort", matches = "[0-9]+")
 class ClickHouseServerIT {
   private final ClickHouseConnector connector = new ClickHouseConnector();
@@ -105,5 +107,38 @@ class ClickHouseServerIT {
       assertThatThrownBy(() -> connector.execute(cancel, cfg, secrets, scoped("first", approval)))
           .isInstanceOf(ConnectorException.class);
     }
+  }
+
+  @Test
+  void aReaderSetUpAsTheDocsAdvisePassesTheTestAndRunsEveryRead() throws Exception {
+    for (String user : List.of("gw_select", "gw_readonly")) {
+      ConnectionConfig reader = as(user);
+      TestResult test = connector.test(reader, secrets, new TestCalls.Context(false));
+      assertThat(test.ok()).as(user + ": " + test.error()).isTrue();
+      assertThat(test.permissions().level()).isEqualTo(TestResult.Level.READ);
+      assertThat(connector.discoverDatabases(reader, secrets, new TestCalls.Context(false)).ok()).isTrue();
+      for (var call : List.of(TestCalls.call("clickhouse_query", "{\"sql\":\"SELECT count() FROM events\"}"),
+          TestCalls.call("clickhouse_list_databases", "{}"), TestCalls.call("clickhouse_list_tables", "{}"),
+          TestCalls.call("clickhouse_describe_table", "{\"table\":\"events\"}"),
+          TestCalls.call("clickhouse_explain", "{\"sql\":\"SELECT * FROM events WHERE id = 1\"}"))) {
+        ToolResult result = connector.execute(call, reader, secrets, scoped("reader", null));
+        assertThat(result.isError()).as(user + " " + call.tool() + ": " + result.content()).isFalse();
+      }
+    }
+  }
+
+  @Test
+  void aProfileWithReadonly2IsToldToDropIt() {
+    TestResult test = connector.test(as("gw_readonly2"), secrets, new TestCalls.Context(false));
+    assertThat(test.ok()).isFalse();
+    assertThat(test.error().code()).isEqualTo("readonly-profile");
+    assertThat(test.error().technical()).contains("Cannot modify 'readonly' setting");
+    assertThat(test.error().message()).contains("Remove readonly from the profile");
+  }
+
+  private ConnectionConfig as(String user) {
+    ObjectNode settings = ((ObjectNode) cfg.config().deepCopy()).put("user", user);
+    return new ConnectionConfig(cfg.id(), cfg.name(), cfg.type(), cfg.env(), cfg.version(), settings,
+        cfg.secretFields(), cfg.metadata());
   }
 }

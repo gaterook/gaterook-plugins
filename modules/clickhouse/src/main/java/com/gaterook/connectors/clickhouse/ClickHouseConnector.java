@@ -40,6 +40,12 @@ public final class ClickHouseConnector implements Connector {
   private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
   private static final Pattern WRITE_GRANT = Pattern.compile(
       "\\b(ALL|INSERT|ALTER|CREATE|DROP|TRUNCATE|OPTIMIZE|KILL|SYSTEM|UNDROP|BACKUP)\\b");
+  /** Why a profile's readonly refuses every read, and what works instead: a test and a refused read say it. */
+  private static final String READONLY_PROFILE = "This user's profile sets readonly, which refuses the settings "
+      + "GateRook sends with every read: readonly=2 refuses readonly=1, and readonly=1 refuses allow_ddl and the "
+      + "limits. Remove readonly from the profile and grant the user only SELECT: GateRook makes each read read-only "
+      + "itself. To keep readonly=1, make allow_ddl, max_execution_time, max_result_rows and result_overflow_mode "
+      + "CHANGEABLE_IN_READONLY.";
   private final ActiveQueries active = new ActiveQueries();
 
   private final ConnectorManifest manifest;
@@ -526,7 +532,7 @@ public final class ClickHouseConnector implements Connector {
     }
     return switch (f.code()) {
       case ClickHouseClient.READONLY -> ToolResult.error("ClickHouse refused it in read-only mode: " + f.message()
-          + " (A user whose profile sets readonly=1 can't take the limits GateRook sends: give it readonly=2.)");
+          + " (" + READONLY_PROFILE + ")");
       case ClickHouseClient.TIMEOUT_EXCEEDED -> ToolResult.error("The query ran longer than "
           + config.maxExecutionSeconds() + " s and ClickHouse stopped it. Narrow it down (a WHERE on the sorting "
           + "key, fewer columns) and try again.");
@@ -541,9 +547,8 @@ public final class ClickHouseConnector implements Connector {
           + f.message()).withChecks(checks);
     }
     if (f.code() == ClickHouseClient.READONLY) {
-      return TestResult.failure("readonly-profile", "This user's profile sets readonly=1, which also forbids the "
-          + "limits GateRook sends with every query. Give the user readonly=2: it may read and set limits, never "
-          + "write.", "code " + f.code() + ": " + f.message()).withChecks(checks);
+      return TestResult.failure("readonly-profile", READONLY_PROFILE, "code " + f.code() + ": " + f.message())
+          .withChecks(checks);
     }
     return TestResult.failure("clickhouse-" + f.code(), "ClickHouse refused the test query: " + f.message(),
         "code " + f.code()).withChecks(checks);
