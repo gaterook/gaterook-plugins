@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "sequence": 6,
-  "generatedAt": "2026-11-13T20:34:19Z",
-  "expiresAt": "2027-02-11T20:34:19Z",
+  "sequence": 7,
+  "generatedAt": "2026-12-02T13:55:56Z",
+  "expiresAt": "2027-03-02T13:55:56Z",
   "entries": [
     {
       "kind": "module",
@@ -92,6 +92,38 @@
             "cassandra_list_keyspaces",
             "cassandra_describe_table",
             "cassandra_query",
+            "cassandra_execute"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "cassandra",
+      "version": "2.0.2",
+      "name": "Apache Cassandra",
+      "description": "Keyspaces, tables and CQL reads on Apache Cassandra and CQL-compatible services. Changes wait for approval.",
+      "requires": {
+        "gateway": ">=2.1.0 & <3.0.0",
+        "connectorApi": ">=2.0.0 & <3.0.0"
+      },
+      "artifact": {
+        "url": "https://github.com/gaterook/gaterook-plugins/releases/download/module-cassandra-2.0.2/cassandra-2.0.2.jar",
+        "sha256": "82aa26eff1e8f457b2737607286dee42f62715d472c18bf6140d6269befab79c",
+        "size": 12028733
+      },
+      "types": [
+        {
+          "id": "cassandra",
+          "name": "Apache Cassandra",
+          "icon": "database",
+          "group": "Databases",
+          "description": "Keyspaces, tables and CQL reads on Apache Cassandra and CQL-compatible services. Changes wait for approval.",
+          "tools": [
+            "cassandra_list_keyspaces",
+            "cassandra_describe_table",
+            "cassandra_query",
+            "cassandra_cluster",
             "cassandra_execute"
           ]
         }
@@ -192,6 +224,41 @@
             "clickhouse_describe_table",
             "clickhouse_explain",
             "clickhouse_running_queries"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "clickhouse",
+      "version": "2.0.2",
+      "name": "ClickHouse",
+      "description": "Bounded analytics queries, approved row changes and cancellation of your active reads.",
+      "requires": {
+        "gateway": ">=2.1.0 & <3.0.0",
+        "connectorApi": ">=2.1.0 & <3.0.0"
+      },
+      "artifact": {
+        "url": "https://github.com/gaterook/gaterook-plugins/releases/download/module-clickhouse-2.0.2/clickhouse-2.0.2.jar",
+        "sha256": "d44ea1fd48978189bf0e4410f7e259997452c7e3e358a504e5b844354ee36be3",
+        "size": 71977
+      },
+      "types": [
+        {
+          "id": "clickhouse",
+          "name": "ClickHouse",
+          "icon": "database",
+          "group": "Databases",
+          "description": "Bounded analytics queries, approved row changes and cancellation of your active reads.",
+          "tools": [
+            "clickhouse_query",
+            "clickhouse_list_databases",
+            "clickhouse_list_tables",
+            "clickhouse_describe_table",
+            "clickhouse_explain",
+            "clickhouse_running_queries",
+            "clickhouse_execute",
+            "clickhouse_cancel_query"
           ]
         }
       ]
@@ -567,6 +634,38 @@
     },
     {
       "kind": "module",
+      "id": "neo4j",
+      "version": "2.0.2",
+      "name": "Neo4j",
+      "description": "Cypher reads in read-only transactions, query plans, the graph's schema and its nodes and paths. Writes wait for approval.",
+      "requires": {
+        "gateway": ">=2.1.0 & <3.0.0",
+        "connectorApi": ">=2.0.0 & <3.0.0"
+      },
+      "artifact": {
+        "url": "https://github.com/gaterook/gaterook-plugins/releases/download/module-neo4j-2.0.2/neo4j-2.0.2.jar",
+        "sha256": "a7628e4147db22ac1b9166aee9397d03b2f2782d8e9849715c259df4430b4d60",
+        "size": 9532311
+      },
+      "types": [
+        {
+          "id": "neo4j",
+          "name": "Neo4j",
+          "icon": "waypoints",
+          "group": "Databases",
+          "description": "Cypher reads in read-only transactions, query plans, the graph's schema and its nodes and paths. Writes wait for approval.",
+          "tools": [
+            "neo4j_schema",
+            "neo4j_query",
+            "neo4j_explain",
+            "neo4j_list_routines",
+            "neo4j_execute"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "module",
       "id": "sql-oracle",
       "version": "1.0.0",
       "name": "Oracle Database",
@@ -660,6 +759,43 @@
     },
     {
       "kind": "module",
+      "id": "sql-oracle",
+      "version": "2.0.2",
+      "name": "Oracle Database",
+      "description": "Schemas, tables, views, routines, queries and their plans on Oracle Database 19c and later. Writes wait for approval.",
+      "requires": {
+        "gateway": ">=2.1.0 & <3.0.0",
+        "connectorApi": ">=2.1.0 & <3.0.0"
+      },
+      "artifact": {
+        "url": "https://github.com/gaterook/gaterook-plugins/releases/download/module-sql-oracle-2.0.2/sql-oracle-2.0.2.jar",
+        "sha256": "15ef220ce96e17536016d53f5e78362400bbdf93205599987a3154f362d500b7",
+        "size": 26420563
+      },
+      "types": [
+        {
+          "id": "oracle",
+          "name": "Oracle Database",
+          "icon": "database",
+          "group": "Databases",
+          "description": "Schemas, tables, views, routines, queries and their plans on Oracle Database 19c and later. Writes wait for approval.",
+          "tools": [
+            "sql_list_schemas",
+            "sql_describe_table",
+            "sql_query",
+            "sql_execute",
+            "sql_explain",
+            "sql_list_objects",
+            "sql_describe_object",
+            "sql_activity",
+            "sql_top_queries",
+            "sql_cancel_query"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "module",
       "id": "sql-sqlserver",
       "version": "1.0.0",
       "name": "SQL Server",
@@ -747,6 +883,43 @@
             "sql_describe_table",
             "sql_query",
             "sql_execute"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "sql-sqlserver",
+      "version": "2.0.2",
+      "name": "SQL Server",
+      "description": "Microsoft SQL Server: schemas, tables, views, routines, queries and their plans. Writes wait for approval.",
+      "requires": {
+        "gateway": ">=2.1.0 & <3.0.0",
+        "connectorApi": ">=2.1.0 & <3.0.0"
+      },
+      "artifact": {
+        "url": "https://github.com/gaterook/gaterook-plugins/releases/download/module-sql-sqlserver-2.0.2/sql-sqlserver-2.0.2.jar",
+        "sha256": "a3f2112e50930ab0ea6de90378868b55377619b9f1c821a0a93e033375e78cb2",
+        "size": 19111364
+      },
+      "types": [
+        {
+          "id": "sqlserver",
+          "name": "SQL Server",
+          "icon": "database",
+          "group": "Databases",
+          "description": "Microsoft SQL Server: schemas, tables, views, routines, queries and their plans. Writes wait for approval.",
+          "tools": [
+            "sql_list_schemas",
+            "sql_describe_table",
+            "sql_query",
+            "sql_execute",
+            "sql_explain",
+            "sql_list_objects",
+            "sql_describe_object",
+            "sql_activity",
+            "sql_top_queries",
+            "sql_cancel_query"
           ]
         }
       ]
