@@ -59,7 +59,7 @@ import tools.jackson.databind.node.ObjectNode;
  */
 class ClickHouseModuleHostIT {
 
-  private static final String GENERATION = "clickhouse@2.0.1";
+  private static final String GENERATION = "clickhouse@2.0.2";
   private static final List<Integer> CORE_PORTS = List.of(7465, 7466);
   private static final Limits DEV = new Limits(1000, 1000, 524_288, 1_048_576, 262_144, 65_536, 8192,
       Duration.ofSeconds(5), Duration.ofSeconds(30), Duration.ofSeconds(10), Duration.ofHours(168));
@@ -134,6 +134,35 @@ class ClickHouseModuleHostIT {
   }
 
   @Test
+  void aLocallyInstalledModuleExecutesOnlyThePreparedAndHumanApprovedWrite() throws Exception {
+    serve("");
+    start();
+    var insert = call("clickhouse_execute", """
+        {"table":"events","operation":"insert","rows":[{"id":17,"value":"reviewed"}]}
+        """);
+    var message = new Messages.Prepare(GENERATION, "ct_prepare", insert, connection(), 5000, DEV, null, null, grant());
+    var prepared = WireCodec.prepared(await(peer.request(Gpp.CONNECTOR_PREPARE, message.write()), Duration.ofSeconds(10)));
+    assertThat(prepared.preview().text()).contains("INSERT INTO", "reviewed");
+    var changed = call("clickhouse_execute", """
+        {"table":"events","operation":"insert","rows":[{"id":18,"value":"different"}]}
+        """);
+    for (var rejected : List.of(new Messages.Execute(GENERATION, "ct_bypass", insert, connection(), 10000, true,
+        null, prepared.preparedState(), null, DEV, null, null, grant()),
+        new Messages.Execute(GENERATION, "ct_other", changed, connection(), 10000, true,
+            "approval-1", prepared.preparedState(), null, DEV, null, null, grant()))) {
+      assertThatThrownBy(() -> await(peer.request(Gpp.CONNECTOR_EXECUTE, rejected.write()), Duration.ofSeconds(10)))
+          .isInstanceOf(IllegalStateException.class).hasMessageContaining("approv");
+    }
+    assertThat(server.getRequestCount()).isZero();
+    var approved = new Messages.Execute(GENERATION, "ct_approved", insert, connection(), 10000, true,
+        "approval-1", prepared.preparedState(), null, DEV, null, null, grant());
+    var result = await(peer.request(Gpp.CONNECTOR_EXECUTE, approved.write()), Duration.ofSeconds(10));
+    assertThat(WireCodec.result(result).isError()).isFalse();
+    assertThat(server.takeRequest(2, TimeUnit.SECONDS).getBody().utf8()).isEqualTo(prepared.preview().text());
+    assertThat(server.getRequestCount()).isOne();
+  }
+
+  @Test
   void theDatabasesOfAServerAreListedForTheConnectionForm() throws Exception {
     serve("{\"meta\":[],\"data\":[[\"analytics\"],[\"archive\"]],\"rows\":2}");
     password = "cnry-ch-discovery-31f0";
@@ -199,7 +228,7 @@ class ClickHouseModuleHostIT {
   // ── The host ────────────────────────────────────────────────────────────────────────────────────────────────
 
   private static Path jar() {
-    return Path.of(System.getProperty("gateway.clickhouseJar", "target/clickhouse-2.0.1.jar"));
+    return Path.of(System.getProperty("gateway.clickhouseJar", "target/clickhouse-2.0.2.jar"));
   }
 
   private static boolean mac() {
@@ -238,6 +267,7 @@ class ClickHouseModuleHostIT {
       @Override
       public Object handle(String method, JsonNode params, JsonRpcPeer.Incoming call) throws RpcException {
         return switch (method) {
+          case Gpp.CALLER_SCOPE -> GppJson.object().put("scope", "module-test-client");
           case Gpp.SECRETS_GET -> {
             if (!"/password".equals(params.path("field").asString())) {
               throw new RpcException(Gpp.SECRET_DENIED, "no secret " + params.path("field").asString());

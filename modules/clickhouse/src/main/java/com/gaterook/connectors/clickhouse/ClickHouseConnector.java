@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.ArrayNode;
@@ -29,7 +30,7 @@ import tools.jackson.databind.node.ObjectNode;
 /**
  * ClickHouse for agents (connector module {@code clickhouse}, docs/clickhouse.md): read-only analytics over the HTTP
  * interface — one query with row and time limits, databases, tables, a table's columns, a query's plan and the queries
- * running now. Nothing here writes: a statement that isn't a read is refused before it leaves the connector
+ * running now. Row changes require a human approval. A non-read statement on a query tool is refused
  * ({@link ReadOnlySql}), and ClickHouse runs every query with {@code readonly=1} and {@code allow_ddl=0}.
  *
  * <p>ClickHouse's refusals of a query (a syntax error, an unknown table, no privilege, the time limit) are results the
@@ -40,7 +41,17 @@ public final class ClickHouseConnector implements Connector {
   private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
   private static final Pattern WRITE_GRANT = Pattern.compile(
       "\\b(ALL|INSERT|ALTER|CREATE|DROP|TRUNCATE|OPTIMIZE|KILL|SYSTEM|UNDROP|BACKUP)\\b");
-  private static final int QUERY_TEXT = 300;
+  /** Why a profile's readonly refuses every read, and what works instead: a test and a refused read say it. */
+  private static final String READONLY_PROFILE = "This user's profile sets readonly, which refuses the settings "
+      + "GateRook sends with every read: readonly=2 refuses readonly=1, and readonly=1 refuses allow_ddl and the "
+      + "limits. Remove readonly from the profile and grant the user only SELECT: GateRook makes each read read-only "
+      + "itself. To keep readonly=1, make allow_ddl, max_execution_time, max_result_rows and result_overflow_mode "
+      + "CHANGEABLE_IN_READONLY.";
+  /** A cancellation refused with code 164: the profile's readonly = 1 refuses the one setting a cancellation adds. */
+  private static final String CANCEL_READONLY = "This user's profile sets readonly, which refuses "
+      + "replace_running_query, the setting GateRook cancels a read with. Make replace_running_query "
+      + "CHANGEABLE_IN_READONLY for this user, or remove readonly from the profile.";
+  private final ActiveQueries active = new ActiveQueries();
 
   private final ConnectorManifest manifest;
 
@@ -72,6 +83,14 @@ public final class ClickHouseConnector implements Connector {
     }
     try {
       ClickHouseConfig config = callConfig(call, cfg);
+      if ("clickhouse_execute".equals(call.tool())) {
+        RowChange.statement(call.arguments(), config.database());
+        return Classification.mutation("Change rows in " + config.database() + ".");
+      }
+      if ("clickhouse_cancel_query".equals(call.tool())) {
+        validateHandle(call.string("handle"));
+        return Classification.mutation("Cancel this client's active query.");
+      }
       Optional<String> scope = scopeProblem(call, config);
       if (scope.isPresent()) return Classification.deny(policy.rule("clickhouse.database"), scope.get(), null);
     } catch (ConnectorException e) {
@@ -83,7 +102,7 @@ public final class ClickHouseConnector implements Connector {
       default -> Optional.empty();
     };
     return problem.map(p -> Classification.deny(policy.rule("clickhouse.read-only"), p,
-        "This connector only reads. Write the change in ClickHouse itself.")).orElseGet(Classification::read);
+        "Use clickhouse_execute for approved row changes.")).orElseGet(Classification::read);
   }
 
   /** The query exactly as it goes to ClickHouse, with the limits it carries; no I/O, no secret. */
@@ -92,6 +111,19 @@ public final class ClickHouseConnector implements Connector {
     ClickHouseConfig config;
     try {
       config = callConfig(call, cfg);
+      if ("clickhouse_execute".equals(call.tool()) || "clickhouse_cancel_query".equals(call.tool())) {
+        String cancel = call.string("handle");
+        boolean write = "clickhouse_execute".equals(call.tool());
+        if (!write) validateHandle(cancel);
+        String action = write ? RowChange.statement(call.arguments(), config.database()) : "Cancel active query " + cancel;
+        ObjectNode payload = NODES.objectNode().put("tool", call.tool()).put("connection", cfg.id())
+            .put("version", cfg.version());
+        payload.set("arguments", call.arguments().deepCopy());
+        return ActionPreview.of(write ? ActionPreview.Kind.SQL : ActionPreview.Kind.TEXT, write ? "sql" : "text",
+            action, cfg.name() + " · " + config.host() + ":" + config.port() + "/" + config.database(),
+            write ? "Change rows in " + config.database() : action).withPayload(payload)
+            .withFields(write ? List.of(new ActionPreview.Field("Values", call.arguments().toString())) : List.of());
+      }
     } catch (ConnectorException e) {
       return ActionPreview.of(ActionPreview.Kind.TEXT, "text", call.tool() + " " + call.arguments(), cfg.name(),
           call.tool() + " on " + cfg.name());
@@ -168,7 +200,7 @@ public final class ClickHouseConnector implements Connector {
       TestResult result = TestResult.success(ms(started), version, user, permissions).withChecks(checks);
       if (!writes.isEmpty()) {
         result = result.withHint(new TestResult.Hint(TestResult.Severity.WARNING, "can-write", null, "This user "
-            + "may also " + String.join(", ", writes) + ". GateRook sends readonly=1 with every query, but use a "
+            + "may also " + String.join(", ", writes) + ". GateRook sends readonly=1 with each read. Use a "
             + "user that can only read for prod."));
       }
       return result;
@@ -184,6 +216,12 @@ public final class ClickHouseConnector implements Connector {
       throws ConnectorException {
     tool(call.tool()).orElseThrow(() -> ConnectorException.badInput(call.tool() + " isn't a tool of ClickHouse "
         + manifest.version() + "."));
+    if ("clickhouse_execute".equals(call.tool()) || "clickhouse_cancel_query".equals(call.tool())) {
+      return approvedChange(call, cfg, secrets, ctx);
+    }
+    if ("clickhouse_running_queries".equals(call.tool())) {
+      return active.list(cfg, ctx, Math.clamp(call.integer("limit", 50), 1, 200));
+    }
     ClickHouseConfig config = callConfig(call, cfg);
     Optional<String> scope = scopeProblem(call, config);
     if (scope.isPresent()) throw ConnectorException.denied(scope.get());
@@ -191,12 +229,90 @@ public final class ClickHouseConnector implements Connector {
     int envRows = ctx.limits() == null ? Integer.MAX_VALUE : ctx.limits().maxRows();
     int rows = Math.min(ch.config().maxRows(), envRows > 0 ? envRows : Integer.MAX_VALUE);
     return switch (call.tool()) {
-      case "clickhouse_query" -> query(ch, call, rows);
+      case "clickhouse_query" -> {
+        var entry = active.begin(cfg, config.database(), ctx);
+        try {
+          ch.identify(entry.serverId());
+          yield query(ch, call, rows);
+        } finally {
+          active.finish(entry);
+        }
+      }
       case "clickhouse_describe_table" -> describe(ch, call);
-      case "clickhouse_list_databases", "clickhouse_list_tables", "clickhouse_explain",
-          "clickhouse_running_queries" -> table(ch, call, rows);
+      case "clickhouse_list_databases", "clickhouse_list_tables", "clickhouse_explain" -> table(ch, call, rows);
       default -> throw ConnectorException.badInput(call.tool() + " isn't implemented here.");
     };
+  }
+
+  @Override
+  public com.gaterook.connector.api.PreparedAction prepare(ToolCall call, ConnectionConfig cfg, SecretResolver secrets,
+      ExecContext ctx) throws ConnectorException {
+    ActionPreview preview = describeAction(call, cfg);
+    if ("clickhouse_cancel_query".equals(call.tool())) active.require(call.string("handle"), cfg, ctx);
+    if (("clickhouse_cancel_query".equals(call.tool()) || "clickhouse_execute".equals(call.tool()))
+        && preview.payload() == null) return com.gaterook.connector.api.PreparedAction.reject("Invalid ClickHouse action.");
+    // For locally installed modules the core shows the original arguments and retains the module's prepared state.
+    return com.gaterook.connector.api.PreparedAction.approval(preview, preview.payload());
+  }
+
+  private ToolResult approvedChange(ToolCall call, ConnectionConfig cfg, SecretResolver secrets, ExecContext ctx)
+      throws ConnectorException {
+    if (!ctx.approved() || ctx.approvalId().isEmpty()) {
+      throw ConnectorException.denied("A person must approve this ClickHouse action.");
+    }
+    JsonNode p = ctx.approvedPayload().or(ctx::preparedState).orElseThrow(() -> ConnectorException.denied("Missing approved action."));
+    if (!p.path("connection").asString("").equals(cfg.id()) || !p.path("version").isIntegralNumber()
+        || p.path("version").asLong() != cfg.version() || !p.path("tool").asString("").equals(call.tool())
+        || !(p.path("arguments") instanceof ObjectNode args)) {
+      throw ConnectorException.denied("This approval belongs to a different action or connection version.");
+    }
+    if (ctx.approvedPayload().isEmpty() && !args.equals(call.arguments())) {
+      throw ConnectorException.denied("The arguments differ from the approved action.");
+    }
+    ClickHouseConfig config = ClickHouseConfig.of(cfg);
+    if (!"clickhouse_execute".equals(call.tool())) {
+      return cancel(args.path("handle").asString(""), config, cfg, secrets, ctx);
+    }
+    config = config.forDatabase(args.path("database").asString(null), true);
+    var result = new ClickHouseClient(config, secrets, ctx).change(RowChange.statement(args, config.database()),
+        Map.of());
+    if (!result.ok()) return ToolResult.error("ClickHouse refused the action (code " + result.failure().code() + ").");
+    return ToolResult.json(NODES.objectNode().put("accepted", true), "ClickHouse accepted the row change.");
+  }
+
+  /**
+   * Stops this client's read without a grant on system tables ({@link ClickHouseClient#replace}). Only the read's own
+   * end confirms it: the replacement also succeeds when it reaches a server that doesn't run the read, such as another
+   * replica behind the same address, or arrives before the read does, so it goes again until the read ends.
+   */
+  private ToolResult cancel(String handle, ClickHouseConfig config, ConnectionConfig cfg, SecretResolver secrets,
+      ExecContext ctx) throws ConnectorException {
+    validateHandle(handle);
+    var query = active.require(handle, cfg, ctx);
+    var client = new ClickHouseClient(config.forDatabase(query.database(), true), secrets, ctx);
+    long until = System.nanoTime() + Math.clamp(ctx.remaining().minusMillis(200).toNanos(), 0, 5_000_000_000L);
+    try {
+      do {
+        var stop = client.replace(query.serverId());
+        if (!stop.ok()) {
+          return ToolResult.error(stop.failure().code() == ClickHouseClient.READONLY ? CANCEL_READONLY
+              : "ClickHouse refused the action (code " + stop.failure().code() + ").");
+        }
+        if (query.ended().await(500, TimeUnit.MILLISECONDS)) {
+          return ToolResult.json(NODES.objectNode().put("accepted", true), "The query has stopped.");
+        }
+      } while (System.nanoTime() < until);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw ConnectorException.timeout("The call was cancelled.");
+    }
+    return ToolResult.error("ClickHouse did not confirm cancellation of this query.");
+  }
+
+  private static void validateHandle(String handle) throws ConnectorException {
+    if (handle == null || !handle.matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")) {
+      throw ConnectorException.badInput("Use a handle returned by clickhouse_running_queries.");
+    }
   }
 
   /** Setup help for the form ({@link ClickHouseSuggestions}); the module host carries it as {@code connector/suggest}. */
@@ -232,15 +348,12 @@ public final class ClickHouseConnector implements Connector {
 
   private static ClickHouseConfig callConfig(ToolCall call, ConnectionConfig cfg) throws ConnectorException {
     boolean needsDatabase = !"clickhouse_list_databases".equals(call.tool())
-        && !"clickhouse_running_queries".equals(call.tool());
+        && !"clickhouse_running_queries".equals(call.tool()) && !"clickhouse_cancel_query".equals(call.tool());
     return ClickHouseConfig.of(cfg).forDatabase(call.string("database"), needsDatabase);
   }
 
   private static Optional<String> scopeProblem(ToolCall call, ClickHouseConfig config) {
     if (config.databases().isEmpty()) return Optional.empty();
-    if ("clickhouse_running_queries".equals(call.tool())) {
-      return Optional.of("Running queries are server-wide and unavailable when only selected databases are exposed.");
-    }
     return "clickhouse_query".equals(call.tool()) || "clickhouse_explain".equals(call.tool())
         ? ReadOnlySql.databaseProblem(call.string("sql"), config.databases()) : Optional.empty();
   }
@@ -408,12 +521,6 @@ public final class ClickHouseConnector implements Connector {
         yield Optional.of(new Statement("EXPLAIN " + kind + " " + r.checked().sql(), Map.of(), Math.min(1000,
             maxRows), null, "Explain (" + kind + ")"));
       }
-      case "clickhouse_running_queries" -> {
-        int limit = Math.min(Math.clamp(call.integer("limit", 50), 1, 200), maxRows);
-        yield Optional.of(new Statement("SELECT query_id, user, round(elapsed, 1) AS elapsed_s, read_rows, "
-            + "memory_usage, substring(query, 1, " + QUERY_TEXT + ") AS query FROM system.processes WHERE query_id "
-            + "!= queryID() ORDER BY elapsed DESC LIMIT " + (limit + 1), Map.of(), limit, null, "Running queries"));
-      }
       default -> Optional.empty();
     };
   }
@@ -445,7 +552,7 @@ public final class ClickHouseConnector implements Connector {
     }
     return switch (f.code()) {
       case ClickHouseClient.READONLY -> ToolResult.error("ClickHouse refused it in read-only mode: " + f.message()
-          + " (A user whose profile sets readonly=1 can't take the limits GateRook sends: give it readonly=2.)");
+          + " (" + READONLY_PROFILE + ")");
       case ClickHouseClient.TIMEOUT_EXCEEDED -> ToolResult.error("The query ran longer than "
           + config.maxExecutionSeconds() + " s and ClickHouse stopped it. Narrow it down (a WHERE on the sorting "
           + "key, fewer columns) and try again.");
@@ -460,9 +567,8 @@ public final class ClickHouseConnector implements Connector {
           + f.message()).withChecks(checks);
     }
     if (f.code() == ClickHouseClient.READONLY) {
-      return TestResult.failure("readonly-profile", "This user's profile sets readonly=1, which also forbids the "
-          + "limits GateRook sends with every query. Give the user readonly=2: it may read and set limits, never "
-          + "write.", "code " + f.code() + ": " + f.message()).withChecks(checks);
+      return TestResult.failure("readonly-profile", READONLY_PROFILE, "code " + f.code() + ": " + f.message())
+          .withChecks(checks);
     }
     return TestResult.failure("clickhouse-" + f.code(), "ClickHouse refused the test query: " + f.message(),
         "code " + f.code()).withChecks(checks);
@@ -495,9 +601,9 @@ public final class ClickHouseConnector implements Connector {
   /** UInt64 comes quoted in ClickHouse's JSON: a number either way, or null. */
   private static void number(ObjectNode out, String name, JsonNode v) {
     if (v.isNumber()) {
-      out.put(name, v.asLong());
-    } else if (v.isString() && v.asString().matches("\\d{1,19}")) {
-      out.put(name, Long.parseLong(v.asString()));
+      out.put(name, v.bigIntegerValue());
+    } else if (v.isString() && v.asString().matches("\\d{1,20}")) {
+      out.put(name, new java.math.BigInteger(v.asString()));
     } else {
       out.putNull(name);
     }

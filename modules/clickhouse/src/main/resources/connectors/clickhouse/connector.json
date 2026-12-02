@@ -2,7 +2,7 @@
   "id": "clickhouse",
   "version": "@module.version@",
   "name": "ClickHouse",
-  "description": "Analytics queries with row and time limits. Read only.",
+  "description": "Bounded analytics queries, approved row changes and cancellation of your active reads.",
   "icon": "database",
   "group": "Databases",
   "configSchema": {
@@ -10,7 +10,7 @@
     "additionalProperties": false,
     "required": ["host", "user"],
     "x-database-selection": {"path": "/databases", "legacyPath": "/database"},
-    "x-card": {"description": "Analytics queries with row and time limits. Read only."},
+    "x-card": {"description": "Bounded analytics queries, approved row changes and cancellation of your active reads."},
     "properties": {
       "host": {
         "type": "string",
@@ -239,7 +239,7 @@
     {
       "name": "clickhouse_running_queries",
       "title": "Running queries",
-      "description": "The queries running on the server now (system.processes): who runs them, for how long, rows read and memory. The query text is cut to 300 characters.",
+      "description": "Lists the active reads submitted by this client on this connection, with cancellation handles and elapsed time.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -253,6 +253,145 @@
       "nature": "READ",
       "resultShape": "TABLE",
       "risk": {"privateData": true, "untrustedContent": true, "egress": "NONE"}
+    },
+    {
+      "name": "clickhouse_execute",
+      "title": "Change table rows",
+      "description": "Insert rows, or update or delete rows matching every equality in where. A person approves the exact statement.",
+      "inputSchema": {
+        "x-requires-human-approval": true,
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "connection",
+          "operation",
+          "table"
+        ],
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "table": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z_0-9]{0,127}$"
+          },
+          "operation": {
+            "enum": [
+              "insert",
+              "update",
+              "delete"
+            ]
+          },
+          "rows": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "minProperties": 1,
+              "maxProperties": 64,
+              "propertyNames": {
+                "pattern": "^[A-Za-z_][A-Za-z_0-9]{0,127}$"
+              },
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "integer",
+                  "number",
+                  "boolean",
+                  "null"
+                ]
+              }
+            }
+          },
+          "set": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 64,
+            "propertyNames": {
+              "pattern": "^[A-Za-z_][A-Za-z_0-9]{0,127}$"
+            },
+            "additionalProperties": {
+              "type": [
+                "string",
+                "integer",
+                "number",
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "where": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 64,
+            "propertyNames": {
+              "pattern": "^[A-Za-z_][A-Za-z_0-9]{0,127}$"
+            },
+            "additionalProperties": {
+              "type": [
+                "string",
+                "integer",
+                "number",
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "nature": "MUTATION",
+      "resultShape": "JSON",
+      "risk": {
+        "privateData": true,
+        "untrustedContent": false,
+        "egress": "NONE"
+      }
+    },
+    {
+      "name": "clickhouse_cancel_query",
+      "title": "Cancel an active query",
+      "description": "Cancels one active read submitted by this client and connection. A person approves the handle.",
+      "inputSchema": {
+        "x-requires-human-approval": true,
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "connection",
+          "handle"
+        ],
+        "properties": {
+          "connection": {
+            "type": "string"
+          },
+          "handle": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "nature": "MUTATION",
+      "resultShape": "JSON",
+      "risk": {
+        "privateData": true,
+        "untrustedContent": false,
+        "egress": "NONE"
+      }
     }
   ]
 }
